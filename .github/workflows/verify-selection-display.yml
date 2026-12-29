@@ -1,0 +1,92 @@
+name: Verify selection display
+on:
+  push:
+    branches: [verify-selection-display]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: xcode-27
+    steps:
+      - uses: actions/checkout@v6
+      - name: Build both EncoreViews objects and run Catalyst clients
+        shell: bash
+        run: |
+          set -euo pipefail
+          xcodebuild -version
+          xcrun swiftc -version
+          sdk=$(xcrun --sdk macosx --show-sdk-path)
+          ios="$sdk/System/iOSSupport"
+          work=$(mktemp -d)
+          paths=(-F "$ios/System/Library/Frameworks" -I "$ios/usr/include")
+          common=(xcrun swiftc -sdk "$sdk" -target arm64-apple-ios16.0-macabi
+                  "${paths[@]}" -O -whole-module-optimization -enable-library-evolution
+                  -parse-as-library -D ENCORE_MOBILE)
+          mobile=("${common[@]}" -target-cpu apple-a9
+                  -Xfrontend -disable-autolink-framework -Xfrontend ActivityKit)
+
+          echo "==> Building mobile EncoreViews object (EncoreApps16)"
+          "${mobile[@]}" -module-name EncoreViews -emit-object \
+            shims/subviews/*.swift -o "$work/mobile.o"
+
+          echo "==> Building modern EncoreViews object (EncoreModern16)"
+          modern=()
+          for f in shims/subviews/*.swift; do
+            if ! grep -Eq '^[[:space:]]*import[[:space:]]+(SwiftUI|WidgetKit)([^[:alnum:]_]|$)' "$f"; then
+              modern+=("$f")
+            fi
+          done
+          "${common[@]}" -D ENCORE_MODERN -target-cpu apple-a11 \
+            -Xfrontend -disable-autolink-frameworks -module-name EncoreViews \
+            -emit-object "${modern[@]}" -o "$work/modern.o"
+
+          echo "==> Checking exported Objective-C class symbols"
+          for obj in "$work/mobile.o" "$work/modern.o"; do
+            xcrun nm -gjU "$obj" | grep -Fx '_OBJC_CLASS_$_UITextSelectionDisplayInteraction'
+          done
+
+          echo "==> Building isolated Catalyst test shim and ObjC regression client"
+          # Catalyst already has the system class. Rename only the test copy.
+          sed 's/^@objc(UITextSelectionDisplayInteraction)$/@objc(EncoreTestSelection)/' \
+            shims/subviews/UIKitBackports.swift > "$work/UIKitBackports.swift"
+          "${mobile[@]}" -module-name SelectionShim -emit-object -emit-module \
+            -emit-module-path "$work/SelectionShim.swiftmodule" \
+            "$work/UIKitBackports.swift" -o "$work/shim.o"
+
+          target=arm64-apple-ios18.0-macabi
+          cc=(xcrun clang -target "$target" -isysroot "$sdk" "${paths[@]}"
+              -fobjc-arc -fblocks -O2 -fno-modules -c tests/mobile/SelectionDisplay.m)
+          "${cc[@]}" -o "$work/original.o"
+          xcrun nm -ju "$work/original.o" | grep -Fx '_OBJC_CLASS_$_UITextSelectionDisplayInteraction'
+          "${cc[@]}" -DUITextSelectionDisplayInteraction=EncoreTestSelection -o "$work/client.o"
+          xcrun nm -ju "$work/client.o" | grep -Fx '_OBJC_CLASS_$_EncoreTestSelection'
+
+          echo "==> Linking and running ObjC regression client"
+          link=(xcrun swiftc -sdk "$sdk" -target "$target" -target-cpu apple-a11
+                "${paths[@]}" -L "$ios/usr/lib" -framework UIKit -framework Foundation
+                -framework QuartzCore -framework CoreGraphics "$work/shim.o")
+          "${link[@]}" "$work/client.o" -o "$work/selection"
+          "$work/selection"
+
+          echo "==> Linking and running Swift bridging client"
+          cat > "$work/main.swift" <<'SWIFT'
+          import UIKit
+          import SelectionShim
+          @main @MainActor struct Bridge {
+              static func main() {
+                  let input = UITextView()
+                  precondition(!input.interactions.contains { $0 is EncoreSelectionDisplayInteraction })
+                  let display = EncoreSelectionDisplayInteraction(textInput: input, delegate: nil)
+                  precondition(display.delegate == nil)
+                  precondition(display.cursorView is any UITextCursorView)
+                  precondition(display.highlightView is any UITextSelectionHighlightView)
+                  let handles = display.handleViews as! [any UIView & UITextSelectionHandleView]
+                  precondition(handles.count == 2 && handles[0].direction == .leading && handles[1].direction == .trailing)
+                  print("Swift selection views passed")
+              }
+          }
+          SWIFT
+          "${link[@]}" -parse-as-library -I "$work" "$work/main.swift" -o "$work/bridge"
+          "$work/bridge"
