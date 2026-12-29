@@ -20,6 +20,7 @@ BRIDGE = '_$sSa10FoundationE19_bridgeToObjectiveCSo7NSArrayCyF'
 CLIENTS = {'control-widget': 'widgets/ControlWidget.swift',
            'weak-proxy': 'mobile/ProxyConfiguration.swift',
            'proxy-values': 'mobile/ProxyConfiguration.swift',
+           'selection-display': 'mobile/SelectionDisplay.m',
            'hosting-layout': 'mobile/HostingLayout.m',
            'update-link': 'mobile/UpdateLink.m', 'arrays': 'runtime/StaticArrays.swift', 'split-arrays': 'runtime/StaticArrays.swift', 'intents': 'intents/Client.swift',
            'controls': 'widgets/Controls.swift', 'weak-controls': 'widgets/Controls.swift',
@@ -50,7 +51,8 @@ def build(work, name, sdk, symbols, link):
           '-no-stdlib-rpath']
     if name == 'older-section':
         cc[cc.index('arm64-apple-ios18.0-macabi')] = 'arm64-apple-ios16.3-macabi'
-    if name in ('control-widget', 'hosting-layout', 'update-link', 'controls', 'weak-controls', 'intent-widget', 'lazy-lifetime', 'anchors', 'observed', 'visibility', 'scroll', 'animation', 'scene', 'traits', 'section',
+    objc = CLIENTS[name].endswith('.m')
+    if objc or name in ('control-widget', 'controls', 'weak-controls', 'intent-widget', 'lazy-lifetime', 'anchors', 'observed', 'visibility', 'scroll', 'animation', 'scene', 'traits', 'section',
                 'encore-section', 'older-section', 'weak-configuration', 'plots', 'margins'):
         support = sdk / 'System/iOSSupport'
         cc += ['-F', support / 'System/Library/Frameworks', '-I', support / 'usr/include']
@@ -84,7 +86,7 @@ def build(work, name, sdk, symbols, link):
         cc += ['-D', 'WEAK_CONTROLS']
     if name == 'system-url-parts':
         cc += ['-D', 'SYSTEM_PARTS']
-    if name in ('update-link', 'hosting-layout'):
+    if objc:
         sp.run(['clang', '-target', 'arm64-apple-ios18.0-macabi', '-isysroot', sdk,
                 '-F', support / 'System/Library/Frameworks', '-I', support / 'usr/include',
                 '-Wno-unguarded-availability-new', '-Wno-availability', '-fobjc-arc', '-fblocks', '-O2', '-c', ROOT / 'tests' / CLIENTS[name], '-o', obj], check=True)
@@ -110,6 +112,10 @@ def build(work, name, sdk, symbols, link):
         selected = {'_OBJC_CLASS_$_UIUpdateLink', '_OBJC_CLASS_$_UIUpdateActionPhase'}
         if not selected <= imports:
             raise ValueError('Missing UIUpdateLink references')
+    if name == 'selection-display':
+        selected = {'_OBJC_CLASS_$_UITextSelectionDisplayInteraction'}
+        if not selected <= imports:
+            raise ValueError('Missing UITextSelectionDisplayInteraction reference')
     if name == 'plots':
         # Whatever of Charts iOS 16 does not have.
         own = set(lines('nm', '-gjU', ROOT / 'build/mobile' / LIB))
@@ -247,7 +253,7 @@ def build(work, name, sdk, symbols, link):
                 '-Xlinker', '-weak_framework', '-Xlinker', 'WidgetKit',
                 '-Xlinker', '-no_data_const', '-o', binary], check=True)
     else:
-        frameworks = ['-framework', 'UIKit', '-framework', 'Foundation', '-framework', 'QuartzCore'] if name in ('update-link', 'hosting-layout') else []
+        frameworks = ['-framework', 'UIKit', '-framework', 'Foundation', '-framework', 'QuartzCore'] if objc else []
         sp.run([*cc, obj, tbd, *frameworks, '-o', binary], check=True)
     if name == 'encore-section':
         # Keep the fixture's required Encore dependency. -weak_library

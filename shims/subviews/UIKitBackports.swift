@@ -1,4 +1,5 @@
 import UIKit
+import ObjectiveC
 
 // UIKit-only backports (no SwiftUI), shared by the iOS 16 and EncoreModern compat builds.
 
@@ -36,13 +37,77 @@ public func stopScrolling(_ scroll: UIScrollView, _ command: Selector) {
     if scroll.isZooming { scroll.setZoomScale(scroll.zoomScale, animated: false) }
 }
 
+private final class SelectionCursor: UIView {
+    private var blinks = false
+    @objc var blinking: Bool {
+        @objc(isBlinking) get { blinks }
+        set { blinks = newValue }
+    }
+    @objc func resetBlinkAnimation() {}
+}
+
+private final class SelectionHighlight: UIView {
+    @objc var selectionRects: NSArray = []
+}
+
+private final class SelectionHandle: UIView {
+    @objc var direction: NSDirectionalRectEdge = .leading
+    @objc var isVertical: Bool { direction == .leading || direction == .trailing }
+    @objc var customShape: UIBezierPath?
+
+    convenience init(_ direction: NSDirectionalRectEdge) {
+        self.init(frame: .zero)
+        self.direction = direction
+    }
+
+    @objc(preferredFrameForRect:)
+    func preferredFrame(for rect: CGRect) -> CGRect { rect }
+}
+
 // UITextView on iOS 16 owns its selection UI. Native interactions in its
 // array must always fail a cast to iOS 17's separate display interaction.
 @objc(UITextSelectionDisplayInteraction)
+@MainActor
 public final class EncoreSelectionDisplayInteraction: NSObject, UIInteraction {
     public private(set) weak var view: UIView?
+    @objc public private(set) weak var textInput: (any UITextInput)?
+    @objc public private(set) weak var delegate: AnyObject?
+
+    private var active = false
+    @objc public var activated: Bool {
+        @objc(isActivated) get { active }
+        set { active = newValue }
+    }
+
+    @objc public var cursorView: UIView = SelectionCursor()
+    @objc public var highlightView: UIView = SelectionHighlight()
+    @objc public var handleViews: NSArray = [SelectionHandle(.leading), SelectionHandle(.trailing)]
+
+    // Swift can check protocol conformance when bridging the handle array.
+    // Use the protocols a client brings along, without requiring iOS 17.
+    private static let viewProtocols: Void = {
+        func adopt(_ type: UIView.Type, _ name: String) {
+            if let p = NSProtocolFromString(name) { _ = class_addProtocol(type, p) }
+        }
+        adopt(SelectionCursor.self, "UITextCursorView")
+        adopt(SelectionHighlight.self, "UITextSelectionHighlightView")
+        adopt(SelectionHandle.self, "UITextSelectionHandleView")
+    }()
+
+    @objc(initWithTextInput:delegate:)
+    public init(textInput: any UITextInput, delegate: AnyObject?) {
+        self.textInput = textInput
+        self.delegate = delegate
+        super.init()
+        _ = Self.viewProtocols
+    }
+
     public func willMove(to view: UIView?) {}
     public func didMove(to view: UIView?) { self.view = view }
+
+    // Keep the client's selection state without installing a second set of views.
+    @objc public func setNeedsSelectionUpdate() {}
+    @objc public func layoutManagedSubviews() {}
 }
 
 #if !ENCORE_MODERN  // the EncoreModern UIKit seam defines frame(in:)
