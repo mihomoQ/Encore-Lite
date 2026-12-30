@@ -1,0 +1,75 @@
+name: Verify zh-Hans localization
+on:
+  push:
+    branches: [verify-zh-hans]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: xcode-27
+    steps:
+      - uses: actions/checkout@v6
+      - name: Run localization tests, iPhoneOS -Werror compiles, and ELReason runtime checks
+        shell: bash
+        run: |
+          set -euo pipefail
+          xcodebuild -version
+          work=$(mktemp -d)
+
+          echo "==> 1. Running tweak/tests/localization.py and binary1 round-trip"
+          python3 tweak/tests/localization.py
+          plutil -convert binary1 -o "$work/Localizable.strings" tweak/app/zh-Hans.lproj/Localizable.strings
+          plutil -lint "$work/Localizable.strings"
+
+          echo "==> 2. Compiling EncoreLaunch.m (arm64 + arm64e) and patcher/main.mm with exact -Wall -Werror flags"
+          ios_sdk=$(xcrun --sdk iphoneos --show-sdk-path)
+          common=(-isysroot "$ios_sdk" -fobjc-arc -O2 -Wall -Werror -Wno-missing-field-initializers)
+          xcrun clang -target arm64-apple-ios15.0 -mcpu=apple-a9 "${common[@]}" -c tweak/launch/EncoreLaunch.m -o "$work/EncoreLaunch.arm64.o"
+          xcrun clang -target arm64e-apple-ios15.0 -mcpu=apple-a12 -fno-ptrauth-objc-class-ro "${common[@]}" -c tweak/launch/EncoreLaunch.m -o "$work/EncoreLaunch.arm64e.o"
+          xcrun clang++ -target arm64-apple-ios15.0 -mcpu=apple-a9 -std=c++17 -DENCORE_JAILBREAK=1 "${common[@]}" -c tweak/patcher/main.mm -o "$work/main.o"
+
+          echo "==> 3. Running native macOS runtime assertions on Localization.h ELReason()"
+          cat > "$work/test_reason.m" <<'OBJC'
+          #import <Foundation/Foundation.h>
+          #import "Localization.h"
+          #include <assert.h>
+          #include <stdio.h>
+
+          static void check(NSString *input, NSString *expected) {
+              NSString *got = ELReason(input);
+              if (![got isEqualToString:expected]) {
+                  fprintf(stderr, "MISMATCH for [%s]\n  expected: %s\n  got:      %s\n",
+                          input.UTF8String, expected.UTF8String, got.UTF8String);
+                  exit(1);
+              }
+          }
+
+          int main(void) {
+              @autoreleasepool {
+                  assert(ELUsesChinese());
+                  check(@"Termius is patched already", @"“Termius”已适配");
+                  check(@"Termius is not patched", @"“Termius”尚未适配");
+                  check(@"Termius is not one that Encore Lite patches", @"“Termius”不在 Encore Lite 的适配范围内");
+                  check(@"Termius does not run without a patch", @"“Termius”需要适配才能运行");
+                  check(@"Termius still needs them, patch it first", @"“Termius”仍需使用这些文件。请先完成适配");
+                  check(@"Termius supports iOS 16 already", @"“Termius”已支持 iOS 16");
+                  check(@"Termius is encrypted; decryption is not supported on iOS 16", @"“Termius”已加密，Encore Lite 无法在 iOS 16 上解密");
+                  check(@"decryption failed (1)", @"解密失败（1）");
+                  check(@"decryption failed (1): nobody is signed in to the App Store", @"解密失败（1）：尚未登录 App Store");
+                  check(@"encore-patch ended unexpectedly (76)", @"encore-patch 意外退出（76）");
+                  check(@"cannot copy the app: Operation not permitted", @"无法复制 App：Operation not permitted");
+                  check(@"cannot keep /tmp/a.ipa", @"无法保存 /tmp/a.ipa");
+                  check(@"the kept copy of Foo.app is missing", @"找不到“Foo.app”的备份");
+                  check(@"the App Store files of Termius were deleted: get it from the App Store again", @"“Termius”的原始文件已删除，请从 App Store 重新下载");
+                  check(@"update is not supported on iOS 16", @"Encore Lite 无法在 iOS 16 上更新适配方案");
+                  check(@"some unknown OS error", @"some unknown OS error");
+                  puts("ELReason runtime assertions passed");
+              }
+              return 0;
+          }
+          OBJC
+          mac_sdk=$(xcrun --sdk macosx --show-sdk-path)
+          xcrun clang -isysroot "$mac_sdk" -fobjc-arc -O2 -Wall -Werror -Itweak -framework Foundation "$work/test_reason.m" -o "$work/test_reason"
+          "$work/test_reason" -AppleLanguages '(zh-Hans)'
